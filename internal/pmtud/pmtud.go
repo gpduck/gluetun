@@ -187,6 +187,15 @@ func makeMTUsToTest(minMTU, maxMTU uint32) (mtus []uint32) {
 	return mtus
 }
 
+// The theoretical limit is 4GiB for IPv6 MTU path discovery jumbograms, but that would
+// create huge buffers which we don't really want to support anyway.
+// The standard frame maximum MTU is 1500 bytes, and there are Jumbo frames with
+// a conventional maximum of 9000 bytes. However, some manufacturers support up
+// 9216-20 = 9196 bytes for the maximum MTU. We thus use buffers of size 9196 to
+// match eventual Jumbo frames. More information at:
+// https://en.wikipedia.org/wiki/Maximum_transmission_unit#MTUs_for_common_media
+const maxPossibleMTU = 9196
+
 func collectReplies(conn net.PacketConn, ipVersion string,
 	tests []pmtudTestUnit, logger Logger,
 ) (err error) {
@@ -195,14 +204,6 @@ func collectReplies(conn net.PacketConn, ipVersion string,
 		echoIDToTestIndex[test.echoID] = i
 	}
 
-	// The theoretical limit is 4GiB for IPv6 MTU path discovery jumbograms, but that would
-	// create huge buffers which we don't really want to support anyway.
-	// The standard frame maximum MTU is 1500 bytes, and there are Jumbo frames with
-	// a conventional maximum of 9000 bytes. However, some manufacturers support up
-	// 9216-20 = 9196 bytes for the maximum MTU. We thus use buffers of size 9196 to
-	// match eventual Jumbo frames. More information at:
-	// https://en.wikipedia.org/wiki/Maximum_transmission_unit#MTUs_for_common_media
-	const maxPossibleMTU = 9196
 	buffer := make([]byte, maxPossibleMTU)
 
 	idsFound := 0

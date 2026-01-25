@@ -107,46 +107,8 @@ func findIPv4NextHopMTU(ctx context.Context, ip netip.Addr,
 
 		switch typedBody := inboundMessage.Body.(type) {
 		case *icmp.DstUnreach:
-			const fragmentationRequiredAndDFFlagSetCode = 4
-			const communicationAdministrativelyProhibitedCode = 13
-			switch inboundMessage.Code {
-			case fragmentationRequiredAndDFFlagSetCode:
-			case communicationAdministrativelyProhibitedCode:
-				return 0, fmt.Errorf("%w: %w (code %d)",
-					ErrICMPDestinationUnreachable,
-					ErrICMPCommunicationAdministrativelyProhibited,
-					inboundMessage.Code)
-			default:
-				return 0, fmt.Errorf("%w: code %d",
-					ErrICMPDestinationUnreachable, inboundMessage.Code)
-			}
-
-			// See https://datatracker.ietf.org/doc/html/rfc1191#section-4
-			// Note: the go library does not handle this NextHopMTU section.
-			nextHopMTU := packetBytes[6:8]
-			mtu = uint32(binary.BigEndian.Uint16(nextHopMTU))
-			err = checkMTU(mtu, minIPv4MTU, physicalLinkMTU)
-			if err != nil {
-				return 0, fmt.Errorf("checking next-hop-mtu found: %w", err)
-			}
-
-			// The code below is really for sanity checks
-			packetLength := len(packetBytes)
-			packetBytes = packetBytes[8:]
-			header, err := ipv4.ParseHeader(packetBytes)
-			if err != nil {
-				return 0, fmt.Errorf("parsing IPv4 header: %w", err)
-			}
-			packetBytes = packetBytes[header.Len:] // truncated original datagram
-
-			const truncated = true
-			err = checkEchoReply(icmpv4Protocol, packetBytes, outboundMessage, truncated)
-			if err != nil {
-				return 0, fmt.Errorf("checking echo reply: %w", err)
-			}
-			logger.Debugf("received dstunreach message with next hop MTU %d, packet length %d, data length %d",
-				mtu, packetLength, len(packetBytes))
-			return mtu, nil
+			return handleIPv4NextHopDstUnreach(ctx, ip, packetBytes,
+				inboundMessage, outboundMessage, physicalLinkMTU, pingTimeout, logger)
 		case *icmp.Echo:
 			inboundID := uint16(typedBody.ID) //nolint:gosec
 			if inboundID == outboundID {
@@ -160,5 +122,139 @@ func findIPv4NextHopMTU(ctx context.Context, ip netip.Addr,
 		default:
 			return 0, fmt.Errorf("%w: %T", ErrICMPBodyUnsupported, typedBody)
 		}
+	}
+}
+
+func handleIPv4NextHopDstUnreach(ctx context.Context, ip netip.Addr,
+	packetBytes []byte, inboundMessage, outboundMessage *icmp.Message,
+	physicalLinkMTU uint32, pingTimeout time.Duration, logger Logger,
+) (mtu uint32, err error) {
+	const fragmentationRequiredAndDFFlagSetCode = 4
+	const communicationAdministrativelyProhibitedCode = 13
+	switch inboundMessage.Code {
+	case fragmentationRequiredAndDFFlagSetCode:
+	case communicationAdministrativelyProhibitedCode:
+		return 0, fmt.Errorf("%w: %w (code %d)",
+			ErrICMPDestinationUnreachable,
+			ErrICMPCommunicationAdministrativelyProhibited,
+			inboundMessage.Code)
+	default:
+		return 0, fmt.Errorf("%w: code %d",
+			ErrICMPDestinationUnreachable, inboundMessage.Code)
+	}
+
+	// See https://datatracker.ietf.org/doc/html/rfc1191#section-4
+	// Note: the go library does not handle this NextHopMTU section.
+	nextHopMTU := packetBytes[6:8]
+	mtu = uint32(binary.BigEndian.Uint16(nextHopMTU))
+	err = checkMTU(mtu, minIPv4MTU, physicalLinkMTU)
+	if err != nil {
+		return 0, fmt.Errorf("checking next-hop-mtu found: %w", err)
+	}
+
+	// The code below is really for sanity checks
+	packetLength := len(packetBytes)
+	packetBytes = packetBytes[8:]
+	header, err := ipv4.ParseHeader(packetBytes)
+	if err != nil {
+		return 0, fmt.Errorf("parsing IPv4 header: %w", err)
+	}
+	packetBytes = packetBytes[header.Len:] // truncated original datagram
+
+	const truncated = true
+	err = checkEchoReply(icmpv4Protocol, packetBytes, outboundMessage, truncated)
+	if err != nil {
+		return 0, fmt.Errorf("checking echo reply: %w", err)
+	}
+	logger.Debugf("received dstunreach message with next hop MTU %d, packet length %d, data length %d",
+		mtu, packetLength, len(packetBytes))
+
+	err = tryIPv4PacketLength(ctx, ip, mtu, pingTimeout, logger)
+	if err == nil {
+		logger.Debugf("confirmed next hop MTU %d is valid", mtu)
+		return mtu, nil
+	}
+	logger.Debugf("next hop MTU %d is too high: %s", mtu, err)
+
+	mtu, err = pmtudMultiSizes(ctx, ip, minIPv4MTU, mtu-1, pingTimeout, logger)
+	if err != nil {
+		return 0, fmt.Errorf("refining MTU below %d: %w", mtu, err)
+	}
+	logger.Debugf("determined next hop MTU is %d", mtu)
+
+	return mtu, nil
+}
+
+func tryIPv4PacketLength(ctx context.Context, ip netip.Addr,
+	mtu uint32, pingTimeout time.Duration, logger Logger,
+) error {
+	conn, err := listenICMPv4(ctx)
+	if err != nil {
+		return fmt.Errorf("listening for ICMP packets: %w", err)
+	}
+
+	logger.Debugf("testing the following single MTU: %d", mtu)
+
+	timedCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
+	go func() {
+		<-timedCtx.Done()
+		conn.Close()
+	}()
+
+	id, message := buildMessageToSend("v4", mtu)
+	encodedMessage, err := message.Marshal(nil)
+	if err != nil {
+		return fmt.Errorf("encoding ICMP message: %w", err)
+	}
+	sentBytes := len(encodedMessage)
+
+	_, err = conn.WriteTo(encodedMessage, &net.IPAddr{IP: ip.AsSlice()})
+	if err != nil {
+		return fmt.Errorf("writing ICMP message: %w", err)
+	}
+
+	buffer := make([]byte, maxPossibleMTU)
+	for {
+		bytesRead, _, err := conn.ReadFrom(buffer)
+		if err != nil {
+			return fmt.Errorf("reading from ICMP connection: %w", err)
+		}
+		packetBytes := buffer[:bytesRead]
+
+		ipPacketLength := len(packetBytes)
+		const icmpProtocol = icmpv4Protocol
+		message, err := icmp.ParseMessage(icmpProtocol, packetBytes)
+		if err != nil {
+			return fmt.Errorf("parsing message: %w", err)
+		}
+
+		echoBody, ok := message.Body.(*icmp.Echo)
+		if !ok {
+			return fmt.Errorf("%w: %T", ErrICMPBodyUnsupported, message.Body)
+		}
+
+		if id != uint16(echoBody.ID) { //nolint:gosec
+			logger.Warnf("ignoring ICMP reply with unexpected ID %d (type: %d, code: %d, length: %d)",
+				echoBody.ID, message.Type, message.Code, ipPacketLength)
+			continue
+		}
+
+		// echo reply should be at most the number of bytes sent,
+		// and can be lower, more precisely 556 bytes, in case
+		// the host we are reaching wants to stay out of trouble
+		// and ensure its echo reply goes through without
+		// fragmentation, see the following page:
+		// https://datatracker.ietf.org/doc/html/rfc1122#page-59
+		const conservativeReplyLength = 556
+		truncated := ipPacketLength < sentBytes &&
+			ipPacketLength == conservativeReplyLength
+		// Check the packet size is the same if the reply is not truncated
+		if !truncated && sentBytes != ipPacketLength {
+			return fmt.Errorf("%w: sent %dB and received %dB",
+				ErrICMPEchoDataMismatch, sentBytes, ipPacketLength)
+		}
+		// Truncated reply or matching reply size
+		return nil
 	}
 }
