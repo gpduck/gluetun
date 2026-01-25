@@ -131,6 +131,7 @@ func findIPv4NextHopMTU(ctx context.Context, ip netip.Addr,
 			}
 
 			// The code below is really for sanity checks
+			packetLength := len(packetBytes)
 			packetBytes = packetBytes[8:]
 			header, err := ipv4.ParseHeader(packetBytes)
 			if err != nil {
@@ -143,10 +144,14 @@ func findIPv4NextHopMTU(ctx context.Context, ip netip.Addr,
 			if err != nil {
 				return 0, fmt.Errorf("checking echo reply: %w", err)
 			}
+			logger.Debugf("received dstunreach message with next hop MTU %d, packet length %d, data length %d",
+				mtu, packetLength, len(packetBytes))
 			return mtu, nil
 		case *icmp.Echo:
 			inboundID := uint16(typedBody.ID) //nolint:gosec
 			if inboundID == outboundID {
+				logger.Debugf("received echo message with packet length %d, data length %d",
+					len(packetBytes), len(typedBody.Data))
 				return physicalLinkMTU, nil
 			}
 			logger.Debugf("discarding received ICMP echo reply with id %d mismatching sent id %d",
