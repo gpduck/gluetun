@@ -21,23 +21,45 @@ var ErrMTUNotFound = errors.New("path MTU discovery failed to find MTU")
 // If the logger is nil, a no-op logger is used.
 // It returns [ErrMTUNotFound] if the MTU could not be determined.
 func PathMTUDiscover(ctx context.Context, ip netip.Addr,
-	physicalLinkMTU uint32, pingTimeout time.Duration, logger Logger) (
+	physicalLinkMTU uint32, tryTimeout time.Duration, logger Logger) (
 	mtu uint32, err error,
 ) {
 	if physicalLinkMTU == 0 {
 		const ethernetStandardMTU = 1500
 		physicalLinkMTU = ethernetStandardMTU
 	}
-	if pingTimeout == 0 {
-		pingTimeout = time.Second
+	if tryTimeout == 0 {
+		tryTimeout = time.Second
 	}
 	if logger == nil {
 		logger = &noopLogger{}
 	}
 
+	// Find a working MTU using ICMP.
+	maxPossibleMTU, err := icmpPathMTUDiscover(ctx, ip, physicalLinkMTU,
+		tryTimeout, logger)
+	if err != nil {
+		return 0, fmt.Errorf("ICMP path MTU discovery: %w", err)
+	}
+
+	// Verify the ICMP MTU found works or refine a lower working MTU
+	// working for TLS. We do this because TCP traffic might be treated
+	// differently by firewalls than ICMP traffic.
+	tlsDialer := makeTLSDialer(tryTimeout, logger)
+	const tlsOverheadSpread = tlsMaxOverhead + tlsMinOverhead
+	const extraSafetyMargin = 20
+	minMTU := maxPossibleMTU - tlsOverheadSpread - extraSafetyMargin
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{1, 1, 1, 1}), 443)
+	return tlsMTUMultiSizes(ctx, tlsDialer, addr, minMTU,
+		maxPossibleMTU, logger)
+}
+
+func icmpPathMTUDiscover(ctx context.Context, ip netip.Addr,
+	physicalLinkMTU uint32, timeout time.Duration, logger Logger,
+) (mtu uint32, err error) {
 	if ip.Is4() {
 		logger.Debug("finding IPv4 next hop MTU")
-		mtu, err = findIPv4NextHopMTU(ctx, ip, physicalLinkMTU, pingTimeout, logger)
+		mtu, err = findIPv4NextHopMTU(ctx, ip, physicalLinkMTU, timeout, logger)
 		switch {
 		case err == nil:
 			return mtu, nil
@@ -47,7 +69,7 @@ func PathMTUDiscover(ctx context.Context, ip netip.Addr,
 		}
 	} else {
 		logger.Debug("requesting IPv6 ICMP packet-too-big reply")
-		mtu, err = getIPv6PacketTooBig(ctx, ip, physicalLinkMTU, pingTimeout, logger)
+		mtu, err = getIPv6PacketTooBig(ctx, ip, physicalLinkMTU, timeout, logger)
 		switch {
 		case err == nil:
 			return mtu, nil
@@ -64,7 +86,7 @@ func PathMTUDiscover(ctx context.Context, ip netip.Addr,
 	if ip.Is6() {
 		minMTU = minIPv6MTU
 	}
-	return pmtudMultiSizes(ctx, ip, minMTU, physicalLinkMTU, pingTimeout, logger)
+	return pmtudMultiSizes(ctx, ip, minMTU, physicalLinkMTU, timeout, logger)
 }
 
 type pmtudTestUnit struct {
@@ -98,7 +120,7 @@ func pmtudMultiSizes(ctx context.Context, ip netip.Addr,
 	if len(mtusToTest) == 1 { // only minMTU because minMTU == maxPossibleMTU
 		return minMTU, nil
 	}
-	logger.Debugf("testing the following MTUs: %v", mtusToTest)
+	logger.Debugf("ICMP testing the following MTUs: %v", mtusToTest)
 
 	tests := make([]pmtudTestUnit, len(mtusToTest))
 	for i := range mtusToTest {
