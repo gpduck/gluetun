@@ -2,11 +2,21 @@
 
 package tcp
 
-import "github.com/qdm12/gluetun/internal/pmtud/constants"
+import (
+	"fmt"
+
+	"github.com/qdm12/gluetun/internal/pmtud/constants"
+)
 
 func stripIPv4Header(reply []byte) (result []byte, ok bool) {
 	if len(reply) < int(constants.IPv4HeaderLength) {
 		return nil, false // not an IPv4 packet
+	}
+
+	version := reply[0] >> 4 //nolint:mnd
+	const ipv4Version = 4
+	if version != ipv4Version {
+		return nil, false
 	}
 	// For IPv4 we need to skip the IP header, which is at least
 	// 20B and can be up to 60B.
@@ -15,5 +25,9 @@ func stripIPv4Header(reply []byte) (result []byte, ok bool) {
 	const ihlMask byte = 0x0F
 	const bytesInWord = 4
 	headerLength := int((reply[0] & ihlMask)) * bytesInWord
+	if len(reply) < headerLength {
+		return nil, false // not enough data for full IPv4 header
+	}
+	fmt.Printf("reply (hdr length %d): %x\n", headerLength, reply)
 	return reply[headerLength:], true
 }

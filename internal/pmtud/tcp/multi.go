@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"sync"
 	"time"
 
 	"github.com/qdm12/gluetun/internal/pmtud/test"
@@ -37,18 +36,47 @@ func pmtudMultiSizes(ctx context.Context, addr netip.AddrPort,
 	for i := range mtusToTest {
 		tests[i] = testUnit{mtu: mtusToTest[i]}
 	}
+	tracker := newTracker()
 
 	const timeout = time.Second
-	var wg sync.WaitGroup
-	wg.Add(len(tests))
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	fd, stop, err := startRawSocket(addr)
+	if err != nil {
+		return 0, fmt.Errorf("starting raw socket: %w", err)
+	}
+	defer stop()
+	errCh := make(chan error)
+	ready := make(chan struct{})
+	go func() {
+		close(ready)
+		errCh <- tracker.listen(runCtx, fd, addr.Port(), addr.Addr().Is4())
+	}()
+	<-ready
+
+	doneCh := make(chan struct{})
 	for i := range tests {
 		go func(i int) {
-			defer wg.Done()
-			err := runTest(ctx, addr, tests[i].mtu, timeout)
+			err := runTest(runCtx, fd, tracker, addr, tests[i].mtu)
+			if err != nil {
+				logger.Debugf("TCP MTU %d test failed: %s", tests[i].mtu, err)
+			}
 			tests[i].ok = err == nil
+			doneCh <- struct{}{}
 		}(i)
 	}
-	wg.Wait()
+
+	for i := range tests {
+		select {
+		case <-doneCh:
+			fmt.Println("DONE", i)
+		case err := <-errCh:
+			if err == nil { // timeout
+				break
+			}
+			return 0, fmt.Errorf("listening for TCP replies: %w", err)
+		}
+	}
 
 	if tests[len(tests)-1].ok {
 		return tests[len(tests)-1].mtu, nil
@@ -56,6 +84,8 @@ func pmtudMultiSizes(ctx context.Context, addr netip.AddrPort,
 
 	for i := len(tests) - 2; i >= 0; i-- { //nolint:mnd
 		if tests[i].ok {
+			stop()
+			cancel()
 			return pmtudMultiSizes(ctx, addr,
 				tests[i].mtu, tests[i+1].mtu-1, logger)
 		}

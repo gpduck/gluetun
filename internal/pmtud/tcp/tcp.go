@@ -2,70 +2,82 @@ package tcp
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"net/netip"
 	"syscall"
-	"time"
 
 	"github.com/jsimonetti/rtnetlink"
-	"github.com/qdm12/gluetun/internal/pmtud/constants"
 )
+
+func startRawSocket(dst netip.AddrPort) (fd fileDescriptor, stop func(), err error) {
+	family := syscall.AF_INET
+	if dst.Addr().Is6() {
+		family = syscall.AF_INET6
+	}
+	fdPlatform, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	if err != nil {
+		return 0, nil, fmt.Errorf("creating raw socket: %w", err)
+	}
+	if dst.Addr().Is4() {
+		err = setIPv4HeaderIncluded(fdPlatform)
+	} else {
+		err = setIPv6HeaderIncluded(fdPlatform)
+	}
+	if err != nil {
+		_ = syscall.Close(fdPlatform)
+		return 0, nil, fmt.Errorf("setting header option on raw socket: %w", err)
+	}
+	stop = func() {
+		_ = syscall.Close(fdPlatform)
+	}
+	return fileDescriptor(fdPlatform), stop, nil
+}
 
 // Craft and send a raw TCP packet to test the MTU.
 // It expects either an RST reply (if no server is listening)
 // or a SYN-ACK/ACK reply (if a server is listening).
-func runTest(ctx context.Context, dst netip.AddrPort, mtu uint32, timeout time.Duration) error {
+func runTest(ctx context.Context, fd fileDescriptor,
+	tracker *tracker, dst netip.AddrPort, mtu uint32,
+) error {
 	src, cleanup, err := getSrc(dst)
 	if err != nil {
 		return fmt.Errorf("getting source address: %w", err)
 	}
 	defer cleanup()
 
-	ipv4 := true
-	family := syscall.AF_INET
-	if dst.Addr().Is6() {
-		ipv4 = false
-		family = syscall.AF_INET6
-	}
-	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
-	if err != nil {
-		return fmt.Errorf("creating raw socket: %w", err)
-	}
-	defer func() {
-		if ctx.Err() == nil {
-			_ = syscall.Close(fd)
-		}
-	}()
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			_ = syscall.Close(fd)
-		}
-	}()
-
-	if dst.Addr().Is4() {
-		err = setIPv4HeaderIncluded(fd)
-	} else {
-		err = setIPv6HeaderIncluded(fd)
-	}
-	if err != nil {
-		return fmt.Errorf("setting header option on raw socket: %w", err)
-	}
+	ch := make(chan []byte, 1)
+	tracker.register(src.Port(), ch)
+	defer tracker.unregister(src.Port())
 
 	packet := createPacket(src, dst, mtu)
 	dstSockAddr := makeSockAddr(dst)
-	err = syscall.Sendto(fd, packet, 0, dstSockAddr)
+	err = sendTo(fd, packet, 0, dstSockAddr)
 	if err != nil {
 		return fmt.Errorf("sending packet: %w", err)
 	}
+	fmt.Println("sent from", src.Port())
 
-	return receiveTCPReply(ctx, fileDescriptor(fd), ipv4, timeout, dst.Port(), src.Port())
+	var reply []byte
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case reply = <-ch:
+	}
+	const tcpFlagsOffset = 13
+	flags := reply[tcpFlagsOffset]
+
+	const (
+		rstFlag byte = 0x04
+		synFlag byte = 0x02
+		ackFlag byte = 0x10
+	)
+	isRST := (flags & rstFlag) != 0
+	isSYNACK := (flags&synFlag) != 0 && (flags&ackFlag) != 0
+	if isRST || isSYNACK {
+		fmt.Println("DEBUGX: valid!")
+		return nil
+	}
+	return fmt.Errorf("invalid TCP flags received: 0x%02x", flags)
 }
 
 func getSrc(dst netip.AddrPort) (src netip.AddrPort, cleanup func(), err error) {
@@ -176,79 +188,5 @@ func makeSockAddr(addr netip.AddrPort) syscall.Sockaddr {
 	return &syscall.SockaddrInet6{
 		Port: int(addr.Port()),
 		Addr: addr.Addr().As16(),
-	}
-}
-
-var errReceiveTimeout = errors.New("timeout whilst receiving from socket")
-
-// receiveTCPReply waits for a TCP reply on the given raw socket file descriptor.
-// It returns nil if an RST or SYN-ACK/ACK packet is received from the expected source port.
-// It returns an error if the timeout is reached or if any other error occurs.
-// Note the srcPort is the expected source port of the packet we will eventually receive,
-// and dstPort is the expected destination port of the packet we will eventually receive.
-func receiveTCPReply(ctx context.Context, fd fileDescriptor, ipv4 bool,
-	timeout time.Duration, srcPort, dstPort uint16,
-) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return fmt.Errorf("%w: after %s", errReceiveTimeout, timeout)
-		}
-
-		err := setSocketTimeout(fd, remaining)
-		if err != nil {
-			return fmt.Errorf("setting socket receive timeout: %w", err)
-		}
-
-		reply := make([]byte, constants.MaxEthernetFrameSize)
-		n, _, err := recvFrom(fd, reply, 0)
-		if err != nil {
-			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
-				const sleepBetweenPolls = 10 * time.Millisecond
-				timer := time.NewTimer(sleepBetweenPolls)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
-				}
-				continue
-			}
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			return fmt.Errorf("receiving on socket: %w", err)
-		}
-		reply = reply[:n]
-
-		if ipv4 {
-			var ok bool
-			reply, ok = stripIPv4Header(reply)
-			if !ok {
-				continue // not an IPv4 packet
-			}
-		}
-
-		const minTCPHeaderLength = 20
-		switch {
-		case len(reply) < minTCPHeaderLength, // not enough data for TCP
-			srcPort != binary.BigEndian.Uint16(reply[0:2]), // unexpected source port
-			dstPort != binary.BigEndian.Uint16(reply[2:4]): // unexpected destination port
-			continue
-		}
-
-		const tcpFlagsOffset = 13
-		flags := reply[tcpFlagsOffset]
-
-		const (
-			rstFlag byte = 0x04
-			synFlag byte = 0x02
-			ackFlag byte = 0x10
-		)
-
-		if (flags&rstFlag) != 0 || ((flags&synFlag) != 0 && (flags&ackFlag) != 0) {
-			return nil
-		}
 	}
 }

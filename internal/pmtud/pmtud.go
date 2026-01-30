@@ -46,6 +46,7 @@ func PathMTUDiscover(ctx context.Context, ip netip.Addr,
 		}
 		return 0, fmt.Errorf("ICMP path MTU discovery: %w", err)
 	}
+	// const maxPossibleMTU uint32 = 1440 // invalid
 
 	// TCP is sometimes treated differently than ICMP by hardware
 	// so run some MTU checks using TCP to confirm our previous findings.
