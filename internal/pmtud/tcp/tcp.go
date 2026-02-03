@@ -10,11 +10,7 @@ import (
 )
 
 func startRawSocket(dst netip.AddrPort) (fd fileDescriptor, stop func(), err error) {
-	family := syscall.AF_INET
-	if dst.Addr().Is6() {
-		family = syscall.AF_INET6
-	}
-	fdPlatform, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	fdPlatform, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, int(htons(syscall.ETH_P_IP)))
 	if err != nil {
 		return 0, nil, fmt.Errorf("creating raw socket: %w", err)
 	}
@@ -31,6 +27,10 @@ func startRawSocket(dst netip.AddrPort) (fd fileDescriptor, stop func(), err err
 		_ = syscall.Close(fdPlatform)
 	}
 	return fileDescriptor(fdPlatform), stop, nil
+}
+
+func htons(i uint16) uint16 {
+	return (i<<8)&0xff00 | i>>8 //nolint:mnd
 }
 
 // Craft and send a raw TCP packet to test the MTU.
